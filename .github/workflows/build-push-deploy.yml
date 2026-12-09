@@ -124,9 +124,11 @@ jobs:
           set -euo pipefail
           echo "$TOKEN" | docker login "$REGISTRY" -u "$NAMESPACE" --password-stdin
           IMG="$REGISTRY/$NAMESPACE/$IMAGE_NAME"
-          docker push "$IMG:$TAG"
+          docker push "$IMG:$TAG" | tee "$RUNNER_TEMP/image-push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -1)
+          test -n "$digest" || { echo "Registry did not report an image digest" >&2; exit 1; }
           docker push "$IMG:latest"
-          docker image inspect "$IMG:$TAG" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s@%s\n' "$IMG" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: [meta, build]
