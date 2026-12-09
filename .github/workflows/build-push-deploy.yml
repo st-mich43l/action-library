@@ -34,6 +34,26 @@ on:
         description: "Image prefix and Docker Hub login user."
         type: string
         required: true
+      deploy-by-digest:
+        description: "Deploy a single published image by its registry digest."
+        type: boolean
+        required: false
+        default: false
+      full-sha-tag:
+        description: "Use the full commit SHA as the image tag."
+        type: boolean
+        required: false
+        default: false
+      build-args:
+        description: "Optional newline-separated non-secret Docker build arguments (KEY=value)."
+        type: string
+        required: false
+        default: ""
+      scan-image:
+        description: "Scan the built image for high and critical vulnerabilities before publishing."
+        type: boolean
+        required: false
+        default: false
       ansible-library-ref:
         type: string
         required: false
@@ -51,47 +71,88 @@ jobs:
       tag: ${{ steps.t.outputs.tag }}
     steps:
       - id: t
-        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        env:
+          FULL_SHA_TAG: ${{ inputs.full-sha-tag }}
+          DEPLOY_BY_DIGEST: ${{ inputs.deploy-by-digest }}
+          IMAGES_JSON: ${{ inputs.images }}
+        run: |
+          if [ "$DEPLOY_BY_DIGEST" = true ]; then
+            test "$(jq 'length' <<< "$IMAGES_JSON")" -eq 1 || { echo 'Digest deployment requires exactly one image'; exit 1; }
+          fi
+          if [ "$FULL_SHA_TAG" = true ]; then tag="$GITHUB_SHA"; else tag="${GITHUB_SHA::7}"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     strategy:
       matrix:
         image: ${{ fromJSON(inputs.images) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - name: Log in to registry
-        env:
-          TOKEN: ${{ secrets.registry-token }}
-        run: echo "$TOKEN" | docker login "${{ inputs.registry }}" -u "${{ inputs.registry-namespace }}" --password-stdin
-
-      - name: Build and push
+      - name: Build image
         env:
           TAG: ${{ needs.meta.outputs.tag }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          REGISTRY: ${{ inputs.registry }}
+          NAMESPACE: ${{ inputs.registry-namespace }}
+          IMAGE_NAME: ${{ matrix.image.name }}
+          DOCKERFILE: ${{ matrix.image.dockerfile }}
+          CONTEXT: ${{ matrix.image.context }}
         run: |
           set -euo pipefail
-          IMG="${{ inputs.registry }}/${{ inputs.registry-namespace }}/${{ matrix.image.name }}"
-          docker build \
-            --build-arg VERSION="$TAG" \
-            --build-arg REVISION="$GITHUB_SHA" \
-            --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -f "${{ matrix.image.dockerfile }}" \
-            -t "$IMG:$TAG" -t "$IMG:latest" \
-            "${{ matrix.image.context }}"
-          docker push "$IMG:$TAG"
+          IMG="$REGISTRY/$NAMESPACE/$IMAGE_NAME"
+          args=()
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "Invalid build argument" >&2; exit 1; }
+            args+=(--build-arg "$line")
+          done <<< "$BUILD_ARGS"
+          docker build --build-arg VERSION="$TAG" --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${args[@]}" \
+            -f "$DOCKERFILE" -t "$IMG:$TAG" -t "$IMG:latest" "$CONTEXT"
+
+      - name: Scan image before publication
+        if: inputs.scan-image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ inputs.registry }}/${{ inputs.registry-namespace }}/${{ matrix.image.name }}:${{ needs.meta.outputs.tag }}
+          format: table
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
+      - name: Log in and publish
+        id: publish
+        env:
+          TOKEN: ${{ secrets.registry-token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          REGISTRY: ${{ inputs.registry }}
+          NAMESPACE: ${{ inputs.registry-namespace }}
+          IMAGE_NAME: ${{ matrix.image.name }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login "$REGISTRY" -u "$NAMESPACE" --password-stdin
+          IMG="$REGISTRY/$NAMESPACE/$IMAGE_NAME"
+          docker push "$IMG:$TAG" | tee "$RUNNER_TEMP/image-push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -1)
+          test -n "$digest" || { echo "Registry did not report an image digest" >&2; exit 1; }
           docker push "$IMG:latest"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf '%s@%s\n' "$IMG" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout service repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout ansible-library
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: st-mich43l/ansible-library
           ref: ${{ inputs.ansible-library-ref }}
@@ -102,8 +163,14 @@ jobs:
         env:
           VAULT_PASS: ${{ secrets.vault-password }}
           TAG: ${{ needs.meta.outputs.tag }}
+          DEPLOY_BY_DIGEST: ${{ inputs.deploy-by-digest }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
+          if [ "$DEPLOY_BY_DIGEST" = true ]; then
+            [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Invalid image digest'; exit 1; }
+            TAG="$DIGEST"
+          fi
           pip install --quiet ansible-core
           # The only deployment collection is ansible.posix. Pin its official
           # GitHub release so Galaxy artifact outages cannot block production.
