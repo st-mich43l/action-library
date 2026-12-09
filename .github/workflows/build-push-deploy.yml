@@ -34,6 +34,11 @@ on:
         description: "Image prefix and Docker Hub login user."
         type: string
         required: true
+      deploy-by-digest:
+        description: "Deploy a single published image by its registry digest."
+        type: boolean
+        required: false
+        default: false
       full-sha-tag:
         description: "Use the full commit SHA as the image tag."
         type: boolean
@@ -68,13 +73,20 @@ jobs:
       - id: t
         env:
           FULL_SHA_TAG: ${{ inputs.full-sha-tag }}
+          DEPLOY_BY_DIGEST: ${{ inputs.deploy-by-digest }}
+          IMAGES_JSON: ${{ inputs.images }}
         run: |
+          if [ "$DEPLOY_BY_DIGEST" = true ]; then
+            test "$(jq 'length' <<< "$IMAGES_JSON")" -eq 1 || { echo 'Digest deployment requires exactly one image'; exit 1; }
+          fi
           if [ "$FULL_SHA_TAG" = true ]; then tag="$GITHUB_SHA"; else tag="${GITHUB_SHA::7}"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     strategy:
       matrix:
         image: ${{ fromJSON(inputs.images) }}
@@ -114,6 +126,7 @@ jobs:
           ignore-unfixed: true
 
       - name: Log in and publish
+        id: publish
         env:
           TOKEN: ${{ secrets.registry-token }}
           TAG: ${{ needs.meta.outputs.tag }}
@@ -128,6 +141,7 @@ jobs:
           digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -1)
           test -n "$digest" || { echo "Registry did not report an image digest" >&2; exit 1; }
           docker push "$IMG:latest"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf '%s@%s\n' "$IMG" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
@@ -149,8 +163,14 @@ jobs:
         env:
           VAULT_PASS: ${{ secrets.vault-password }}
           TAG: ${{ needs.meta.outputs.tag }}
+          DEPLOY_BY_DIGEST: ${{ inputs.deploy-by-digest }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
+          if [ "$DEPLOY_BY_DIGEST" = true ]; then
+            [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Invalid image digest'; exit 1; }
+            TAG="$DIGEST"
+          fi
           pip install --quiet ansible-core
           # The only deployment collection is ansible.posix. Pin its official
           # GitHub release so Galaxy artifact outages cannot block production.
